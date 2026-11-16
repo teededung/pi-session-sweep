@@ -43,6 +43,14 @@ A `config.json` file is generated in the extension root on first run:
 - `enabled`: Enable or disable the extension (`true` | `false`).
 - `iconMode`: Picker icon set (`"auto"` | `"nerd"` | `"fallback"`). Can also be overridden via `PI_SESSION_SWEEP_ICON_MODE` or `PI_NERD_FONT`.
 
+## More Pi Extensions
+
+| Package | Description | Install |
+| --- | --- | --- |
+| [pi-agy-provider](https://github.com/teededung/pi-agy-provider) | Antigravity (`agy`) provider & multi-agent orchestrator (`/swarm`, `/boost`, `/teamwork`, `/btw`) | `pi install npm:pi-agy-provider` |
+| [pi-md-render](https://github.com/teededung/pi-md-render) | Streaming-first rich Markdown, code, Mermaid & LaTeX rendering for the Pi TUI | `pi install npm:pi-md-render` |
+| [pi-session-sweep](https://github.com/teededung/pi-session-sweep) | Session management & cleanup with native `agy` conversation cleanup | `pi install npm:pi-session-sweep` |
+
 ## License
 
 MIT
