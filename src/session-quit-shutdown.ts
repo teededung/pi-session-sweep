@@ -5,11 +5,18 @@ import { getErrorMessage } from "./error-utils.ts";
 import {
   deleteAgyConversation,
   extractAgyConversationIds,
-  purgeAgyConversationIndexesSync,
+  scheduleAgyIndexPurgeOnExit,
 } from "./session-antigravity.ts";
 
 let pendingSessionFileForQuitDeletion: string | undefined;
 let pendingAgyConversationIds: string[] = [];
+
+export interface FlushScheduledSessionDeletionOptions {
+  homeDirectory?: string;
+  registerProcessExitSweep?: boolean;
+  reason?: string;
+  deleteSessionFile?: typeof deleteSessionFile;
+}
 
 export function scheduleSessionDeletionForQuit(
   sessionFile: string | undefined,
@@ -26,7 +33,7 @@ export function clearScheduledSessionDeletionForQuit(): void {
 
 export async function flushScheduledSessionDeletionForQuit(
   ctx: ExtensionContext,
-  options?: { homeDirectory?: string; registerProcessExitSweep?: boolean },
+  options?: FlushScheduledSessionDeletionOptions,
 ): Promise<void> {
   const sessionFile = pendingSessionFileForQuitDeletion;
   const agyIds = new Set(pendingAgyConversationIds);
@@ -38,7 +45,12 @@ export async function flushScheduledSessionDeletionForQuit(
     return;
   }
 
-  // Also extract any Antigravity conversation IDs directly from ctx/file
+  // Never delete on non-quit shutdown events (`/reload`, `/new`, `/resume`, `/fork`).
+  if (options?.reason !== undefined && options.reason !== "quit") {
+    return;
+  }
+
+  // Extract any Antigravity conversation IDs BEFORE deleting the `.jsonl` file.
   try {
     for (const cid of extractAgyConversationIds(ctx, sessionFile)) {
       agyIds.add(cid);
@@ -47,7 +59,29 @@ export async function flushScheduledSessionDeletionForQuit(
     // Ignore extraction errors
   }
 
-  // Delete all associated Antigravity conversations (including descendant subagents)
+  // Delete the Pi session file FIRST so permanent Antigravity cleanup only runs
+  // if the session file deletion actually succeeded (or was unpersisted).
+  if (sessionFile) {
+    const deleteSessionFileFn = options?.deleteSessionFile ?? deleteSessionFile;
+    try {
+      const deleteResult = await deleteSessionFileFn(sessionFile);
+      if (!deleteResult.ok) {
+        ctx.ui.notify(
+          `Failed to delete the current session during shutdown: ${deleteResult.error}`,
+          "warning",
+        );
+        return;
+      }
+    } catch (error) {
+      ctx.ui.notify(
+        `Failed to delete the current session during shutdown: ${getErrorMessage(error)}`,
+        "warning",
+      );
+      return;
+    }
+  }
+
+  // Delete all associated Antigravity conversations (including descendant subagents/swarms)
   const allDeletedAgyIds = new Set<string>(agyIds);
   for (const conversationId of agyIds) {
     try {
@@ -68,28 +102,6 @@ export async function flushScheduledSessionDeletionForQuit(
   // (after all `session_shutdown` handlers have completed) without needing any
   // coordination with the ACP provider extension.
   if (allDeletedAgyIds.size > 0 && options?.registerProcessExitSweep !== false) {
-    const homeDir = options?.homeDirectory;
-    process.once("exit", () => {
-      purgeAgyConversationIndexesSync(allDeletedAgyIds, homeDir);
-    });
-  }
-
-  if (!sessionFile) {
-    return;
-  }
-
-  try {
-    const deleteResult = await deleteSessionFile(sessionFile);
-    if (!deleteResult.ok) {
-      ctx.ui.notify(
-        `Failed to delete the current session during shutdown: ${deleteResult.error}`,
-        "warning",
-      );
-    }
-  } catch (error) {
-    ctx.ui.notify(
-      `Failed to delete the current session during shutdown: ${getErrorMessage(error)}`,
-      "warning",
-    );
+    scheduleAgyIndexPurgeOnExit(allDeletedAgyIds, options?.homeDirectory);
   }
 }

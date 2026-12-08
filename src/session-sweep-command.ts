@@ -12,7 +12,12 @@ import {
 import { getSessionTitle } from "./session-format.ts";
 import { getErrorMessage } from "./error-utils.ts";
 import { deleteSessionFile } from "./session-delete.ts";
-import { cleanupAgyConversationsForSession } from "./session-antigravity.ts";
+import {
+  deleteAgyConversation,
+  extractAgyConversationIds,
+  findLockedAgyConversationIds,
+  scheduleAgyIndexPurgeOnExit,
+} from "./session-antigravity.ts";
 import { loadSessions } from "./session-source.ts";
 import { selectSessionsForSweep } from "./session-selection.ts";
 import type {
@@ -82,9 +87,29 @@ function buildSelectionSummary(sessions: readonly SessionInfo[]): string {
   return preview;
 }
 
-function buildConfirmationMessage(sessions: readonly SessionInfo[]): string {
+export interface DeleteSelectedSessionsOptions {
+  deleteSessionFile?: typeof deleteSessionFile;
+  deleteAgyConversation?: typeof deleteAgyConversation;
+  findLockedAgyConversationIds?: typeof findLockedAgyConversationIds;
+  homeDirectory?: string;
+  registerExitSweep?: boolean;
+}
+
+export function buildConfirmationMessage(
+  sessions: readonly SessionInfo[],
+  scope: SessionScope = "current",
+): string {
   const noun = sessions.length === 1 ? "session" : "sessions";
-  return `Delete ${sessions.length} selected ${noun}?\n\n${buildSelectionSummary(sessions)}\n\nThis action removes session files and any linked Antigravity conversations. Pi will try trash first, then permanent delete if trash is unavailable.`;
+  const distinctWorkspaces = new Set(
+    sessions.map((session) => session.cwd).filter((cwd) => typeof cwd === "string" && cwd.length > 0),
+  );
+  const scopeWarning =
+    distinctWorkspaces.size > 1
+      ? `\n\nWARNING: Selection spans ${distinctWorkspaces.size} workspaces (scope: ${scope}).`
+      : scope === "all" && sessions.length > 6
+        ? `\n\nWARNING: Deleting ${sessions.length} sessions across all-workspaces view.`
+        : "";
+  return `Delete ${sessions.length} selected ${noun}?\n\n${buildSelectionSummary(sessions)}${scopeWarning}\n\nPi session files will try trash first (falling back to permanent delete if trash is unavailable). Linked Antigravity conversations are deleted permanently and cannot be restored from trash.`;
 }
 
 function summarizeFailures(
@@ -99,10 +124,16 @@ function summarizeFailures(
     .join("\n");
 }
 
-async function deleteSelectedSessions(
+export async function deleteSelectedSessions(
   selectedSessions: readonly SessionInfo[],
   currentSessionFile: string | undefined,
+  options: DeleteSelectedSessionsOptions = {},
 ): Promise<BatchDeleteResult> {
+  const deleteSessionFileFn = options.deleteSessionFile ?? deleteSessionFile;
+  const deleteAgyConversationFn = options.deleteAgyConversation ?? deleteAgyConversation;
+  const findLockedAgyFn = options.findLockedAgyConversationIds ?? findLockedAgyConversationIds;
+  const homeDirectory = options.homeDirectory;
+
   const result: BatchDeleteResult = {
     deleted: [],
     failed: [],
@@ -111,6 +142,32 @@ async function deleteSelectedSessions(
       unlink: 0,
     },
   };
+
+  // Pre-extract linked Antigravity IDs before deleting any `.jsonl` files,
+  // and check OS presence locks in a single batch so active tabs are protected.
+  const agyIdsBySessionPath = new Map<string, string[]>();
+  const allCandidateAgyIds = new Set<string>();
+  for (const session of selectedSessions) {
+    if (currentSessionFile && session.path === currentSessionFile) {
+      continue;
+    }
+    const ids = extractAgyConversationIds(undefined, session.path);
+    agyIdsBySessionPath.set(session.path, ids);
+    for (const id of ids) {
+      allCandidateAgyIds.add(id);
+    }
+  }
+
+  let lockedAgyIds = new Set<string>();
+  if (allCandidateAgyIds.size > 0) {
+    try {
+      lockedAgyIds = await findLockedAgyFn(allCandidateAgyIds, homeDirectory);
+    } catch {
+      lockedAgyIds = new Set<string>();
+    }
+  }
+
+  const allDeletedAgyIds = new Set<string>();
 
   for (const session of selectedSessions) {
     if (currentSessionFile && session.path === currentSessionFile) {
@@ -121,12 +178,34 @@ async function deleteSelectedSessions(
       continue;
     }
 
+    const agyIds = agyIdsBySessionPath.get(session.path) ?? [];
+    const lockedMatch = agyIds.find((id) => lockedAgyIds.has(id));
+    if (lockedMatch) {
+      result.failed.push({
+        session,
+        error: `Refused to delete: linked Antigravity conversation (${lockedMatch.slice(0, 8)}) is active (presence lock held by another process).`,
+      });
+      continue;
+    }
+
     try {
-      await cleanupAgyConversationsForSession(undefined, session.path);
-      const deleteResult = await deleteSessionFile(session.path);
+      // Delete the Pi session file FIRST (recoverable via Trash). Only clean up
+      // permanent Antigravity storage after the Pi file deletion succeeds.
+      const deleteResult = await deleteSessionFileFn(session.path);
       if (deleteResult.ok) {
         result.deleted.push(session);
         result.methods[deleteResult.method] += 1;
+
+        for (const cid of agyIds) {
+          try {
+            const removed = await deleteAgyConversationFn(cid, homeDirectory);
+            for (const id of removed) {
+              allDeletedAgyIds.add(id);
+            }
+          } catch {
+            // Best-effort cleanup; session file is already removed
+          }
+        }
       } else {
         result.failed.push({
           session,
@@ -139,6 +218,10 @@ async function deleteSelectedSessions(
         error: getErrorMessage(error),
       });
     }
+  }
+
+  if (allDeletedAgyIds.size > 0 && options.registerExitSweep !== false) {
+    scheduleAgyIndexPurgeOnExit(allDeletedAgyIds, homeDirectory);
   }
 
   return result;
@@ -246,7 +329,7 @@ export async function handleSessionSweepCommand(
 
     const confirmed = await ctx.ui.confirm(
       "Delete selected sessions",
-      buildConfirmationMessage(selectedSessions),
+      buildConfirmationMessage(selectedSessions, parsed.scope),
     );
 
     if (!confirmed) {

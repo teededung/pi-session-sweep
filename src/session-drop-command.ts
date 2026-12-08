@@ -23,6 +23,7 @@ import {
 import {
   deleteAgyConversation,
   extractAgyConversationIds,
+  scheduleAgyIndexPurgeOnExit,
 } from "./session-antigravity.ts";
 
 type DropMode = "fresh" | "quit" | "agent" | "sweep";
@@ -36,9 +37,13 @@ interface ParsedArgs {
 }
 
 type DeleteSessionFileFn = typeof deleteSessionFile;
+type DeleteAgyConversationFn = typeof deleteAgyConversation;
 
 export interface SessionDropCommandOptions {
   deleteSessionFile?: DeleteSessionFileFn;
+  deleteAgyConversation?: DeleteAgyConversationFn;
+  homeDirectory?: string;
+  registerExitSweep?: boolean;
 }
 
 function dropUsage(): string {
@@ -127,7 +132,9 @@ function buildFreshConfirmationMessage(
 
   parts.push(
     "",
-    "Pi will try moving files to trash first, then permanently delete them if trash is unavailable.",
+    agyIds.length > 0
+      ? "Pi will try moving the session file to trash first (falling back to permanent delete if trash is unavailable). Linked Antigravity conversations are deleted permanently."
+      : "Pi will try moving files to trash first, then permanently delete them if trash is unavailable.",
   );
 
   return parts.join("\n");
@@ -155,7 +162,9 @@ function buildQuitConfirmationMessage(
 
   parts.push(
     "",
-    "Pi will try moving files to trash first, then permanently delete them if trash is unavailable.",
+    agyIds.length > 0
+      ? "Pi will try moving the session file to trash first (falling back to permanent delete if trash is unavailable). Linked Antigravity conversations are deleted permanently."
+      : "Pi will try moving files to trash first, then permanently delete them if trash is unavailable.",
   );
 
   return parts.join("\n");
@@ -190,23 +199,27 @@ function buildAgentConfirmationMessage(
   parts.push(
     `Target agent: ${targetAgent.name}`,
     "",
-    "Pi will try moving the old session to trash first, then permanently delete it if trash is unavailable.",
+    agyIds.length > 0
+      ? "Pi will try moving the old session to trash first (falling back to permanent delete if trash is unavailable). Linked Antigravity conversations are deleted permanently."
+      : "Pi will try moving the old session to trash first, then permanently delete it if trash is unavailable.",
   );
 
   return parts.join("\n");
 }
 
+type PostSwitchContext = Pick<ExtensionCommandContext, "sessionManager" | "ui">;
+
 async function deletePreviousSessionAfterSwitch(
-  ctx: ExtensionCommandContext,
+  ctx: PostSwitchContext,
   previousSessionFile: string | undefined,
   deleteSessionFileFn: DeleteSessionFileFn,
-): Promise<void> {
+): Promise<boolean> {
   if (!previousSessionFile) {
     ctx.ui.notify(
       "Started a new session. Previous session was not persisted, so nothing was deleted.",
       "info",
     );
-    return;
+    return true;
   }
 
   const currentSessionFile = ctx.sessionManager.getSessionFile();
@@ -215,7 +228,7 @@ async function deletePreviousSessionAfterSwitch(
       "Started session appears to match the previous session path; skipped deleting it for safety.",
       "warning",
     );
-    return;
+    return false;
   }
 
   try {
@@ -225,7 +238,7 @@ async function deletePreviousSessionAfterSwitch(
         `Started a new session, but failed to delete the previous session: ${deleteResult.error}`,
         "warning",
       );
-      return;
+      return false;
     }
 
     const methodLabel = deleteResult.method === "trash" ? "moved to trash" : "permanently deleted";
@@ -233,23 +246,73 @@ async function deletePreviousSessionAfterSwitch(
       `Started a new session and ${methodLabel} the previous session (${getSessionLabel(previousSessionFile)}).`,
       "info",
     );
+    return true;
   } catch (error) {
     ctx.ui.notify(
       `Started a new session, but failed to delete the previous session: ${getErrorMessage(error)}`,
       "warning",
     );
+    return false;
   }
 }
+
+async function cleanupDroppedSessionAfterSwitch(
+  ctx: PostSwitchContext,
+  previousSessionFile: string | undefined,
+  agyIds: string[],
+  options: SessionDropCommandOptions,
+): Promise<void> {
+  const deleteSessionFileFn = options.deleteSessionFile ?? deleteSessionFile;
+  const deleteAgyConversationFn = options.deleteAgyConversation ?? deleteAgyConversation;
+  const deletedSessionOk = await deletePreviousSessionAfterSwitch(
+    ctx,
+    previousSessionFile,
+    deleteSessionFileFn,
+  );
+  if (!deletedSessionOk) {
+    return;
+  }
+
+  const allDeletedAgyIds = new Set<string>();
+  for (const cid of agyIds) {
+    try {
+      const removed = await deleteAgyConversationFn(cid, options.homeDirectory);
+      for (const id of removed) {
+        allDeletedAgyIds.add(id);
+      }
+    } catch {
+      // Best-effort Antigravity cleanup
+    }
+  }
+
+  if (allDeletedAgyIds.size > 0 && options.registerExitSweep !== false) {
+    scheduleAgyIndexPurgeOnExit(allDeletedAgyIds, options.homeDirectory);
+  }
+}
+
+type NewSessionOptionsWithReplacement = {
+  setup?: (sessionManager: SessionManager) => Promise<void>;
+  withSession?: (ctx: PostSwitchContext) => Promise<void>;
+};
 
 async function startNewSession(
   ctx: ExtensionCommandContext,
   setup: ((sessionManager: SessionManager) => Promise<void>) | undefined,
   failureMessagePrefix: string,
+  withSession?: (ctx: PostSwitchContext) => Promise<void>,
 ): Promise<{ cancelled: boolean }> {
   try {
-    const newSessionResult = await ctx.newSession(
-      setup ? { setup } : undefined,
-    );
+    const newSessionFn = ctx.newSession as (
+      options?: NewSessionOptionsWithReplacement,
+    ) => Promise<{ cancelled: boolean }>;
+    const sessionOptions: NewSessionOptionsWithReplacement | undefined =
+      setup || withSession
+        ? {
+            ...(setup ? { setup } : {}),
+            ...(withSession ? { withSession } : {}),
+          }
+        : undefined;
+    const newSessionResult = await newSessionFn.call(ctx, sessionOptions);
     if (newSessionResult.cancelled) {
       ctx.ui.notify("New session cancelled.", "info");
       return { cancelled: true };
@@ -265,17 +328,24 @@ async function startFreshSession(
   ctx: ExtensionCommandContext,
   previousSessionFile: string | undefined,
   agyIds: string[],
-  deleteSessionFileFn: DeleteSessionFileFn,
+  options: SessionDropCommandOptions,
 ): Promise<void> {
-  const result = await startNewSession(ctx, undefined, "Failed to start a new session");
-  if (result.cancelled) {
+  let postSwitchHandled = false;
+  const result = await startNewSession(
+    ctx,
+    undefined,
+    "Failed to start a new session",
+    async (replacementCtx) => {
+      postSwitchHandled = true;
+      await cleanupDroppedSessionAfterSwitch(replacementCtx, previousSessionFile, agyIds, options);
+    },
+  );
+  if (result.cancelled || postSwitchHandled) {
     return;
   }
 
-  await deletePreviousSessionAfterSwitch(ctx, previousSessionFile, deleteSessionFileFn);
-  for (const cid of agyIds) {
-    await deleteAgyConversation(cid);
-  }
+  // Fallback for older Pi builds that do not invoke `withSession`
+  await cleanupDroppedSessionAfterSwitch(ctx, previousSessionFile, agyIds, options);
 }
 
 async function startAgentTargetSession(
@@ -283,21 +353,24 @@ async function startAgentTargetSession(
   previousSessionFile: string | undefined,
   targetAgent: SelectableAgent,
   agyIds: string[],
-  deleteSessionFileFn: DeleteSessionFileFn,
+  options: SessionDropCommandOptions,
 ): Promise<void> {
+  let postSwitchHandled = false;
   const result = await startNewSession(
     ctx,
     async (sessionManager) => appendActiveAgentSessionEntry(sessionManager, targetAgent.name),
     `Failed to start a new session for agent '${targetAgent.name}'`,
+    async (replacementCtx) => {
+      postSwitchHandled = true;
+      await cleanupDroppedSessionAfterSwitch(replacementCtx, previousSessionFile, agyIds, options);
+    },
   );
-  if (result.cancelled) {
+  if (result.cancelled || postSwitchHandled) {
     return;
   }
 
-  await deletePreviousSessionAfterSwitch(ctx, previousSessionFile, deleteSessionFileFn);
-  for (const cid of agyIds) {
-    await deleteAgyConversation(cid);
-  }
+  // Fallback for older Pi builds that do not invoke `withSession`
+  await cleanupDroppedSessionAfterSwitch(ctx, previousSessionFile, agyIds, options);
 }
 
 async function requestGracefulQuit(
@@ -360,8 +433,15 @@ export async function handleSessionDropCommand(
     return;
   }
 
+  if (typeof ctx.isIdle === "function" && !ctx.isIdle()) {
+    ctx.ui.notify(
+      `Cannot run /${DROP_COMMAND} while the agent is busy. Wait for the current turn to finish or abort it first.`,
+      "warning",
+    );
+    return;
+  }
+
   const previousSessionFile = ctx.sessionManager.getSessionFile();
-  const deleteSessionFileFn = options.deleteSessionFile ?? deleteSessionFile;
   const agyIds = extractAgyConversationIds(ctx, previousSessionFile);
 
   if (parsed.mode === "fresh") {
@@ -375,7 +455,7 @@ export async function handleSessionDropCommand(
       return;
     }
 
-    await startFreshSession(ctx, previousSessionFile, agyIds, deleteSessionFileFn);
+    await startFreshSession(ctx, previousSessionFile, agyIds, options);
     return;
   }
 
@@ -421,5 +501,5 @@ export async function handleSessionDropCommand(
     return;
   }
 
-  await startAgentTargetSession(ctx, previousSessionFile, targetAgent, agyIds, deleteSessionFileFn);
+  await startAgentTargetSession(ctx, previousSessionFile, targetAgent, agyIds, options);
 }

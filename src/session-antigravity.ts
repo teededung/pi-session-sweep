@@ -1,3 +1,4 @@
+import { spawn } from "node:child_process";
 import { existsSync, promises as fs, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -90,16 +91,8 @@ export function extractAgyConversationIds(
         }
       }
 
-      if (ownedIds.size === 0 && !sawScopedEntry && !fileHeaderSessionId) {
-        const regex = /"conversationId"\s*:\s*"([0-9a-fA-F-]{36})"/g;
-        let match: RegExpExecArray | null;
-        while ((match = regex.exec(content)) !== null) {
-          const id = match[1];
-          if (id && UUID_REGEX.test(id)) {
-            unscopedIds.add(id.toLowerCase());
-          }
-        }
-      }
+      // Never fall back to regex-scanning arbitrary file text: unrelated tool
+      // outputs or custom entries can embed `"conversationId": "<uuid>"`.
     } catch {
       // Ignore errors reading session file
     }
@@ -190,6 +183,26 @@ export function purgeAgyConversationIndexesSync(
       } catch {
         // Optional column
       }
+      try {
+        const deleteFts = summaryDb.prepare(
+          "DELETE FROM conversations_fts WHERE LOWER(conversation_id) = ?",
+        );
+        for (const cid of normalizedIds) {
+          deleteFts.run(cid);
+        }
+      } catch {
+        // Optional FTS table on older agy versions
+      }
+      try {
+        const deleteParentEdge = summaryDb.prepare(
+          "DELETE FROM conversation_parents WHERE LOWER(conversation_id) = ? OR LOWER(parent_id) = ?",
+        );
+        for (const cid of normalizedIds) {
+          deleteParentEdge.run(cid, cid);
+        }
+      } catch {
+        // Optional parent-edge table on older agy versions
+      }
     } catch {
       // Ignore locked/corrupt DB on exit
     } finally {
@@ -248,13 +261,188 @@ export function purgeAgyConversationIndexesSync(
   }
 }
 
+const pendingExitPurgeByHome = new Map<string, Set<string>>();
+let exitPurgeListenerRegistered = false;
+
+function flushScheduledAgyExitPurge(): void {
+  exitPurgeListenerRegistered = false;
+  const entries = Array.from(pendingExitPurgeByHome.entries());
+  pendingExitPurgeByHome.clear();
+  for (const [homeDir, ids] of entries) {
+    purgeAgyConversationIndexesSync(ids, homeDir);
+  }
+}
+
 /**
- * Deletes an Antigravity conversation and all its descendant subagent conversations:
- * - SQLite databases: ~/.gemini/antigravity-cli/conversations/<id>.db*
+ * Registers a single deduplicated `process.once("exit")` handler to re-purge
+ * SQLite summary/FTS indexes after any warm `agy acp` process flushes on SIGTERM.
+ */
+export function scheduleAgyIndexPurgeOnExit(
+  idsToDelete: Iterable<string>,
+  homeDirectory = homedir(),
+): void {
+  let bucket = pendingExitPurgeByHome.get(homeDirectory);
+  let added = false;
+  for (const id of idsToDelete) {
+    const clean = id?.trim().toLowerCase();
+    if (!clean || !UUID_REGEX.test(clean)) continue;
+    if (!bucket) {
+      bucket = new Set<string>();
+      pendingExitPurgeByHome.set(homeDirectory, bucket);
+    }
+    bucket.add(clean);
+    added = true;
+  }
+
+  if (added && !exitPurgeListenerRegistered) {
+    exitPurgeListenerRegistered = true;
+    process.once("exit", flushScheduledAgyExitPurge);
+  }
+}
+
+const FLOCK_PROBE_SCRIPT = [
+  "import fcntl, os, sys",
+  "for p in sys.argv[1:]:",
+  "    try:",
+  "        fd = os.open(p, os.O_RDONLY)",
+  "    except OSError:",
+  "        continue",
+  "    try:",
+  "        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)",
+  "        fcntl.flock(fd, fcntl.LOCK_UN)",
+  "    except BlockingIOError:",
+  "        print(p)",
+  "    except OSError:",
+  "        pass",
+  "    finally:",
+  "        os.close(fd)",
+].join("\n");
+
+/**
+ * Detects which Antigravity conversation IDs currently hold an active OS flock
+ * on `~/.gemini/antigravity-cli/presence/<cid>.lock` (indicating an open `agy`
+ * process or another active Pi tab). Stale 0-byte `.lock` files left behind
+ * after exit do not hold a flock and are NOT reported as locked.
+ */
+export async function findLockedAgyConversationIds(
+  conversationIds: Iterable<string>,
+  homeDirectory = homedir(),
+): Promise<Set<string>> {
+  const lockedIds = new Set<string>();
+  if (process.platform === "win32") {
+    return lockedIds;
+  }
+
+  const agyCliDir = join(homeDirectory, ".gemini", "antigravity-cli");
+  const pathToCid = new Map<string, string>();
+  for (const rawId of conversationIds) {
+    const cid = rawId?.trim().toLowerCase();
+    if (!cid || !UUID_REGEX.test(cid)) continue;
+    const lockPath = join(agyCliDir, "presence", `${cid}.lock`);
+    if (existsSync(lockPath)) {
+      pathToCid.set(lockPath, cid);
+    }
+  }
+  if (pathToCid.size === 0) {
+    return lockedIds;
+  }
+
+  const lockPaths = Array.from(pathToCid.keys());
+  const lockedPaths = await new Promise<string[]>((resolve) => {
+    let settled = false;
+    const finish = (paths: string[]): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(paths);
+    };
+
+    let child: ReturnType<typeof spawn>;
+    try {
+      child = spawn("python3", ["-c", FLOCK_PROBE_SCRIPT, ...lockPaths], {
+        stdio: ["ignore", "pipe", "ignore"],
+        windowsHide: true,
+      });
+    } catch {
+      finish([]);
+      return;
+    }
+
+    const timer = setTimeout(() => {
+      try {
+        child.kill();
+      } catch {
+        // Ignore
+      }
+      finish([]);
+    }, 2_000);
+    timer.unref?.();
+
+    const chunks: Buffer[] = [];
+    child.stdout?.on("data", (chunk: unknown) => {
+      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)));
+    });
+    child.on("error", () => finish([]));
+    child.on("close", (status) => {
+      if (status !== 0) {
+        finish([]);
+        return;
+      }
+      const output = Buffer.concat(chunks).toString("utf8");
+      finish(
+        output
+          .split(/\r?\n/)
+          .map((line) => line.trim())
+          .filter(Boolean),
+      );
+    });
+  });
+
+  for (const lockPath of lockedPaths) {
+    const cid = pathToCid.get(lockPath);
+    if (cid) {
+      lockedIds.add(cid);
+    }
+  }
+  return lockedIds;
+}
+
+async function collectSwarmMemberConversationIds(
+  conversationId: string,
+  brainDir: string,
+): Promise<string[]> {
+  const membersPath = join(brainDir, conversationId, ".system_generated", "swarm", "members.json");
+  try {
+    const raw = await fs.readFile(membersPath, "utf8");
+    const parsed = toRecord(JSON.parse(raw));
+    const members = Array.isArray(parsed?.members) ? parsed.members : [];
+    const seen = new Set<string>();
+    for (const item of members) {
+      const rec = toRecord(item);
+      const rawCid =
+        typeof rec?.conversation_id === "string"
+          ? rec.conversation_id
+          : typeof rec?.conversationId === "string"
+            ? rec.conversationId
+            : undefined;
+      const cid = rawCid?.trim().toLowerCase();
+      if (cid && UUID_REGEX.test(cid)) {
+        seen.add(cid);
+      }
+    }
+    return Array.from(seen);
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Deletes an Antigravity conversation and all its descendant subagent/swarm conversations:
+ * - SQLite databases: ~/.gemini/antigravity-cli/conversations/<id>.db*, conversations_precompact/<id>.db*
  * - Metadata annotations: ~/.gemini/antigravity-cli/annotations/<id>.pbtxt
  * - Presence & implicit: ~/.gemini/antigravity-cli/presence/<id>.lock, implicit/<id>.pb
  * - Brain logs & tasks: ~/.gemini/antigravity-cli/brain/<id>
- * - Summary DB & caches: ~/.gemini/antigravity-cli/conversation_summaries.db,
+ * - Summary/FTS/parent DB & caches: ~/.gemini/antigravity-cli/conversation_summaries.db,
  *   cache/conversation_metadata.json, cache/last_conversations.json
  */
 export async function deleteAgyConversation(
@@ -311,6 +499,16 @@ export async function deleteAgyConversation(
         // No subagents directory
       }
 
+      const swarmChildren = await collectSwarmMemberConversationIds(
+        current,
+        join(agyCliDir, "brain"),
+      );
+      for (const childId of swarmChildren) {
+        if (!idsToDelete.has(childId)) {
+          queue.push(childId);
+        }
+      }
+
       if (summaryDb) {
         try {
           const rows = summaryDb
@@ -326,6 +524,19 @@ export async function deleteAgyConversation(
           }
         } catch {
           // Best-effort
+        }
+        try {
+          const parentRows = summaryDb
+            .prepare("SELECT conversation_id FROM conversation_parents WHERE LOWER(parent_id) = ?")
+            .all(current) as Array<{ conversation_id?: string }>;
+          for (const row of parentRows) {
+            const childId = row.conversation_id?.trim().toLowerCase();
+            if (childId && UUID_REGEX.test(childId) && !idsToDelete.has(childId)) {
+              queue.push(childId);
+            }
+          }
+        } catch {
+          // Optional table on older agy versions
         }
       }
     }
@@ -344,6 +555,9 @@ export async function deleteAgyConversation(
       join(agyCliDir, "conversations", `${cid}.db`),
       join(agyCliDir, "conversations", `${cid}.db-wal`),
       join(agyCliDir, "conversations", `${cid}.db-shm`),
+      join(agyCliDir, "conversations_precompact", `${cid}.db`),
+      join(agyCliDir, "conversations_precompact", `${cid}.db-wal`),
+      join(agyCliDir, "conversations_precompact", `${cid}.db-shm`),
       join(agyCliDir, "annotations", `${cid}.pbtxt`),
       join(agyCliDir, "presence", `${cid}.lock`),
       join(agyCliDir, "implicit", `${cid}.pb`),

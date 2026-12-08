@@ -43,8 +43,12 @@ export default function sessionSweepExtension(pi: ExtensionAPI): void {
     return;
   }
 
-  pi.on("session_shutdown", async (_event, ctx) => {
-    await flushScheduledSessionDeletionForQuit(ctx);
+  pi.on("session_shutdown", async (event, ctx) => {
+    const reason =
+      event && typeof (event as { reason?: unknown }).reason === "string"
+        ? (event as { reason: string }).reason
+        : undefined;
+    await flushScheduledSessionDeletionForQuit(ctx, { reason });
   });
 
   pi.registerCommand(DROP_COMMAND, {

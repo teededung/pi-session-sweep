@@ -11,6 +11,16 @@ registerHooks({
     try {
       return nextResolve(specifier, context);
     } catch (error) {
+      if (specifier === "@earendil-works/pi-coding-agent") {
+        return {
+          url:
+            "data:text/javascript," +
+            encodeURIComponent(
+              "export const SessionManager = { list: async () => [], listAll: async () => [] };",
+            ),
+          shortCircuit: true,
+        };
+      }
       if (specifier === "@earendil-works/pi-tui") {
         return {
           url:
@@ -333,5 +343,431 @@ test("flushScheduledSessionDeletionForQuit + purgeAgyConversationIndexesSync swe
 
   // Direct sync helper is also idempotent on empty/already-deleted sets
   purgeAgyConversationIndexesSync([cid], home);
+});
+
+test("extractAgyConversationIds ignores UUIDs mentioned inside message text when session header is missing", async (t) => {
+  const tmp = await mkdtemp(path.join(tmpdir(), "pi-session-sweep-regex-"));
+  t.after(() => rm(tmp, { recursive: true, force: true }));
+
+  const sessionFile = path.join(tmp, "headerless.jsonl");
+  const mentionedCid = "99999999-9999-4999-8999-999999999999";
+
+  // Headerless JSONL containing a tool result / unrelated custom entry that embeds a conversationId field
+  await writeFile(
+    sessionFile,
+    [
+      JSON.stringify({
+        type: "message",
+        message: {
+          role: "toolResult",
+          details: { conversationId: mentionedCid },
+        },
+      }),
+      JSON.stringify({
+        type: "custom",
+        customType: "unrelated-extension",
+        data: { conversationId: mentionedCid },
+      }),
+    ].join("\n"),
+    "utf8",
+  );
+
+  assert.deepEqual(extractAgyConversationIds(undefined, sessionFile), []);
+});
+
+test("deleteAgyConversation cleans agy 1.5.26 swarm workers, precompact DBs, conversation_parents, and conversations_fts", async (t) => {
+  const home = await mkdtemp(path.join(tmpdir(), "pi-session-sweep-agy1526-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+
+  const agyBase = path.join(home, ".gemini", "antigravity-cli");
+  await mkdir(path.join(agyBase, "conversations"), { recursive: true });
+  await mkdir(path.join(agyBase, "conversations_precompact"), { recursive: true });
+  await mkdir(path.join(agyBase, "annotations"), { recursive: true });
+  await mkdir(path.join(agyBase, "cache"), { recursive: true });
+
+  const rootCid = "11111111-1111-4111-8111-aaaaaaaaaaa1";
+  const swarmWorkerCid = "22222222-2222-4222-8222-aaaaaaaaaaa2";
+  const parentTableChildCid = "33333333-3333-4333-8333-aaaaaaaaaaa3";
+  const keepCid = "44444444-4444-4444-8444-aaaaaaaaaaa4";
+
+  for (const cid of [rootCid, swarmWorkerCid, parentTableChildCid, keepCid]) {
+    await writeFile(path.join(agyBase, "conversations", `${cid}.db`), "db", "utf8");
+    await writeFile(path.join(agyBase, "conversations_precompact", `${cid}.db`), "pre", "utf8");
+    await writeFile(path.join(agyBase, "conversations_precompact", `${cid}.db-wal`), "wal", "utf8");
+    await mkdir(path.join(agyBase, "brain", cid), { recursive: true });
+  }
+
+  // Swarm members roster pointing to swarmWorkerCid
+  const swarmDir = path.join(agyBase, "brain", rootCid, ".system_generated", "swarm");
+  await mkdir(swarmDir, { recursive: true });
+  await writeFile(
+    path.join(swarmDir, "members.json"),
+    JSON.stringify({
+      members: [{ name: "worker-1", conversation_id: swarmWorkerCid }],
+    }),
+    "utf8",
+  );
+
+  // SQLite DB with agy 1.5.26 tables: conversation_summaries, conversation_parents, conversations_fts
+  const dbPath = path.join(agyBase, "conversation_summaries.db");
+  const db = new DatabaseSync(dbPath);
+  db.exec(`
+    CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, parent_conversation_id TEXT, title TEXT);
+    CREATE TABLE conversation_parents (conversation_id TEXT PRIMARY KEY, parent_id TEXT NOT NULL);
+    CREATE VIRTUAL TABLE conversations_fts USING fts5(conversation_id UNINDEXED, title, searchable_text);
+  `);
+  for (const [cid, title] of [
+    [rootCid, "Root"],
+    [swarmWorkerCid, "SwarmWorker"],
+    [parentTableChildCid, "ParentTableChild"],
+    [keepCid, "Keep"],
+  ] as const) {
+    db.prepare("INSERT INTO conversation_summaries VALUES (?, ?, ?)").run(cid, null, title);
+    db.prepare("INSERT INTO conversations_fts VALUES (?, ?, ?)").run(cid, title, `${title} body`);
+  }
+  db.prepare("INSERT INTO conversation_parents VALUES (?, ?)").run(parentTableChildCid, rootCid);
+  db.close();
+
+  const deletedIds = await deleteAgyConversation(rootCid, home);
+  assert.deepEqual(
+    new Set(deletedIds),
+    new Set([rootCid, swarmWorkerCid, parentTableChildCid]),
+  );
+
+  await assert.rejects(stat(path.join(agyBase, "conversations", `${swarmWorkerCid}.db`)));
+  await assert.rejects(stat(path.join(agyBase, "conversations", `${parentTableChildCid}.db`)));
+  await assert.rejects(stat(path.join(agyBase, "conversations_precompact", `${rootCid}.db`)));
+  await assert.rejects(stat(path.join(agyBase, "conversations_precompact", `${rootCid}.db-wal`)));
+  assert.ok(await stat(path.join(agyBase, "conversations_precompact", `${keepCid}.db`)));
+
+  const checkDb = new DatabaseSync(dbPath, { readOnly: true });
+  const summaries = (
+    checkDb.prepare("SELECT conversation_id FROM conversation_summaries").all() as Array<{
+      conversation_id: string;
+    }>
+  ).map((r) => r.conversation_id);
+  const ftsRows = (
+    checkDb.prepare("SELECT conversation_id FROM conversations_fts").all() as Array<{
+      conversation_id: string;
+    }>
+  ).map((r) => r.conversation_id);
+  const parentRows = checkDb.prepare("SELECT conversation_id FROM conversation_parents").all();
+  checkDb.close();
+
+  assert.deepEqual(summaries, [keepCid]);
+  assert.deepEqual(ftsRows, [keepCid]);
+  assert.deepEqual(parentRows, []);
+});
+
+test("flushScheduledSessionDeletionForQuit skips deletion on non-quit shutdown reasons and preserves agy when .jsonl delete fails", async (t) => {
+  const tmp = await mkdtemp(path.join(tmpdir(), "pi-session-sweep-shutdown-"));
+  t.after(() => rm(tmp, { recursive: true, force: true }));
+
+  const sessionFile = path.join(tmp, "session.jsonl");
+  const agyBase = path.join(tmp, ".gemini", "antigravity-cli");
+  const cid = "55555555-5555-4555-8555-555555555555";
+  await mkdir(path.join(agyBase, "conversations"), { recursive: true });
+  await writeFile(path.join(agyBase, "conversations", `${cid}.db`), "db", "utf8");
+  await writeFile(
+    sessionFile,
+    [
+      JSON.stringify({ type: "session", version: 3, id: "sess-quit-guard" }),
+      JSON.stringify({
+        type: "custom",
+        customType: "pi-agy-conversation-state",
+        data: { sessionId: "sess-quit-guard", conversationId: cid },
+      }),
+    ].join("\n"),
+    "utf8",
+  );
+
+  // 1. Non-quit shutdown (e.g. /reload) must cancel scheduled deletion without touching files
+  scheduleSessionDeletionForQuit(sessionFile, [cid]);
+  await flushScheduledSessionDeletionForQuit(
+    { ui: { notify: () => {} } } as unknown as Parameters<typeof flushScheduledSessionDeletionForQuit>[0],
+    {
+      homeDirectory: tmp,
+      registerProcessExitSweep: false,
+      reason: "reload",
+    } as Record<string, unknown>,
+  );
+
+  assert.ok(await stat(sessionFile));
+  assert.ok(await stat(path.join(agyBase, "conversations", `${cid}.db`)));
+
+  // 2. Subsequent quit shutdown after cancellation must also do nothing
+  await flushScheduledSessionDeletionForQuit(
+    { ui: { notify: () => {} } } as unknown as Parameters<typeof flushScheduledSessionDeletionForQuit>[0],
+    {
+      homeDirectory: tmp,
+      registerProcessExitSweep: false,
+      reason: "quit",
+    } as Record<string, unknown>,
+  );
+  assert.ok(await stat(sessionFile));
+  assert.ok(await stat(path.join(agyBase, "conversations", `${cid}.db`)));
+
+  // 3. When .jsonl deletion fails during quit, agy conversation must NOT be deleted
+  scheduleSessionDeletionForQuit(sessionFile, [cid]);
+  await flushScheduledSessionDeletionForQuit(
+    { ui: { notify: () => {} } } as unknown as Parameters<typeof flushScheduledSessionDeletionForQuit>[0],
+    {
+      homeDirectory: tmp,
+      registerProcessExitSweep: false,
+      reason: "quit",
+      deleteSessionFile: async () => ({ ok: false, method: "unlink", error: "EACCES" }),
+    } as Record<string, unknown>,
+  );
+  assert.ok(await stat(sessionFile));
+  assert.ok(await stat(path.join(agyBase, "conversations", `${cid}.db`)));
+});
+
+test("deleteSelectedSessions deletes .jsonl before agy, aborts agy cleanup on .jsonl failure, and skips actively locked agy sessions", async (t) => {
+  const { deleteSelectedSessions } = (await import("../src/session-sweep-command.ts")) as Record<
+    string,
+    unknown
+  >;
+  assert.equal(typeof deleteSelectedSessions, "function");
+
+  const tmp = await mkdtemp(path.join(tmpdir(), "pi-session-sweep-batch-"));
+  t.after(() => rm(tmp, { recursive: true, force: true }));
+
+  const makeSession = async (name: string, sid: string, cid: string) => {
+    const filePath = path.join(tmp, `${name}.jsonl`);
+    await writeFile(
+      filePath,
+      [
+        JSON.stringify({ type: "session", version: 3, id: sid }),
+        JSON.stringify({
+          type: "custom",
+          customType: "pi-agy-conversation-state",
+          data: { sessionId: sid, conversationId: cid },
+        }),
+      ].join("\n"),
+      "utf8",
+    );
+    return {
+      id: sid,
+      path: filePath,
+      cwd: tmp,
+      created: new Date(1000),
+      modified: new Date(1000),
+      messageCount: 1,
+      firstMessage: name,
+      allMessagesText: name,
+    };
+  };
+
+  const cidOk = "66666666-6666-4666-8666-666666666661";
+  const cidFail = "66666666-6666-4666-8666-666666666662";
+  const cidLocked = "66666666-6666-4666-8666-666666666663";
+  const sessOk = await makeSession("ok", "sess-ok", cidOk);
+  const sessFail = await makeSession("fail", "sess-fail", cidFail);
+  const sessLocked = await makeSession("locked", "sess-locked", cidLocked);
+
+  const events: string[] = [];
+  const fn = deleteSelectedSessions as (
+    sessions: unknown[],
+    current: string | undefined,
+    options?: Record<string, unknown>,
+  ) => Promise<{ deleted: Array<{ id: string }>; failed: Array<{ session: { id: string }; error: string }> }>;
+
+  const result = await fn([sessOk, sessFail, sessLocked], undefined, {
+    findLockedAgyConversationIds: async () => new Set([cidLocked]),
+    deleteSessionFile: async (p: string) => {
+      events.push(`deleteFile:${path.basename(p)}`);
+      if (p === sessFail.path) {
+        return { ok: false, method: "unlink", error: "disk busy" };
+      }
+      await rm(p, { force: true });
+      return { ok: true, method: "trash" };
+    },
+    deleteAgyConversation: async (cid: string) => {
+      events.push(`deleteAgy:${cid}`);
+      return [cid];
+    },
+    registerExitSweep: false,
+  });
+
+  assert.deepEqual(
+    result.deleted.map((s) => s.id),
+    ["sess-ok"],
+  );
+  assert.deepEqual(
+    result.failed.map((f) => f.session.id),
+    ["sess-fail", "sess-locked"],
+  );
+  assert.match(result.failed[1]!.error, /active|lock/i);
+  // Order guarantee: deleteFile happens BEFORE deleteAgy, and failed/locked never call deleteAgy
+  assert.deepEqual(events, [
+    "deleteFile:ok.jsonl",
+    `deleteAgy:${cidOk}`,
+    "deleteFile:fail.jsonl",
+  ]);
+});
+
+test("handleSessionDropCommand refuses while agent is busy and uses withSession replacement context safely", async (t) => {
+  const { handleSessionDropCommand } = await import("../src/session-drop-command.ts");
+  const tmp = await mkdtemp(path.join(tmpdir(), "pi-session-sweep-drop-"));
+  t.after(() => rm(tmp, { recursive: true, force: true }));
+
+  const oldFile = path.join(tmp, "old.jsonl");
+  const cid = "77777777-7777-4777-8777-777777777777";
+  await writeFile(
+    oldFile,
+    [
+      JSON.stringify({ type: "session", version: 3, id: "sess-old" }),
+      JSON.stringify({
+        type: "custom",
+        customType: "pi-agy-conversation-state",
+        data: { sessionId: "sess-old", conversationId: cid },
+      }),
+    ].join("\n"),
+    "utf8",
+  );
+
+  // 1. Busy session must be refused before confirming or deleting
+  const notifications: Array<{ msg: string; level: string }> = [];
+  let confirmCalled = false;
+  await handleSessionDropCommand("", {
+    hasUI: true,
+    isIdle: () => false,
+    sessionManager: {
+      getSessionFile: () => oldFile,
+      getSessionId: () => "sess-old",
+      getEntries: () => [],
+    },
+    ui: {
+      notify: (msg: string, level: string) => notifications.push({ msg, level }),
+      confirm: async () => {
+        confirmCalled = true;
+        return true;
+      },
+    },
+  } as unknown as Parameters<typeof handleSessionDropCommand>[1]);
+
+  assert.equal(confirmCalled, false);
+  assert.ok(notifications.some((n) => /busy|idle|running/i.test(n.msg)));
+  assert.ok(await stat(oldFile));
+
+  // 2. Idle drop with Pi 1.8+ `withSession`: old ctx throws after newSession(), must use replacementCtx!
+  let oldCtxInvalidated = false;
+  const replacementNotifications: string[] = [];
+  const callOrder: string[] = [];
+  await handleSessionDropCommand(
+    "",
+    {
+      hasUI: true,
+      isIdle: () => true,
+      sessionManager: {
+        getSessionFile: () => {
+          if (oldCtxInvalidated) throw new Error("stale old ctx.sessionManager");
+          return oldFile;
+        },
+        getSessionId: () => "sess-old",
+        getEntries: () => [],
+      },
+      ui: {
+        notify: (msg: string) => {
+          if (oldCtxInvalidated) throw new Error("stale old ctx.ui");
+          notifications.push({ msg, level: "info" });
+        },
+        confirm: async () => true,
+      },
+      newSession: async (opts?: { withSession?: (rctx: unknown) => Promise<void> }) => {
+        oldCtxInvalidated = true;
+        if (opts?.withSession) {
+          await opts.withSession({
+            sessionManager: { getSessionFile: () => path.join(tmp, "new.jsonl") },
+            ui: { notify: (msg: string) => replacementNotifications.push(msg) },
+          });
+        }
+        return { cancelled: false };
+      },
+    } as unknown as Parameters<typeof handleSessionDropCommand>[1],
+    {
+      deleteSessionFile: async (p: string) => {
+        callOrder.push(`deleteFile:${path.basename(p)}`);
+        await rm(p, { force: true });
+        return { ok: true, method: "trash" as const };
+      },
+      deleteAgyConversation: async (id: string) => {
+        callOrder.push(`deleteAgy:${id}`);
+        return [id];
+      },
+      registerExitSweep: false,
+    } as Record<string, unknown>,
+  );
+
+  assert.deepEqual(callOrder, ["deleteFile:old.jsonl", `deleteAgy:${cid}`]);
+  assert.ok(replacementNotifications.some((m) => /Started a new session/i.test(m)));
+});
+
+test("findLockedAgyConversationIds detects active OS flock without false positives on stale locks, and scheduleAgyIndexPurgeOnExit deduplicates exit listeners", async (t) => {
+  const { spawn } = await import("node:child_process");
+  const mod = (await import("../src/session-antigravity.ts")) as Record<string, unknown>;
+  assert.equal(typeof mod.findLockedAgyConversationIds, "function");
+  assert.equal(typeof mod.scheduleAgyIndexPurgeOnExit, "function");
+
+  const home = await mkdtemp(path.join(tmpdir(), "pi-session-sweep-lock-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+
+  const presenceDir = path.join(home, ".gemini", "antigravity-cli", "presence");
+  await mkdir(presenceDir, { recursive: true });
+  const activeCid = "88888888-8888-4888-8888-888888888881";
+  const staleCid = "88888888-8888-4888-8888-888888888882";
+  const activeLock = path.join(presenceDir, `${activeCid}.lock`);
+  const staleLock = path.join(presenceDir, `${staleCid}.lock`);
+  await writeFile(activeLock, "", "utf8");
+  await writeFile(staleLock, "", "utf8");
+
+  // Hold a real OS flock in a child process on POSIX
+  const holder = spawn(
+    "python3",
+    [
+      "-c",
+      "import fcntl, os, sys, time\nfd=os.open(sys.argv[1], os.O_RDWR)\nfcntl.flock(fd, fcntl.LOCK_EX)\nprint('LOCKED', flush=True)\ntime.sleep(30)\n",
+      activeLock,
+    ],
+    { stdio: ["ignore", "pipe", "pipe"] },
+  );
+  t.after(() => {
+    try {
+      holder.kill("SIGKILL");
+    } catch {
+      // ignore
+    }
+  });
+
+  await new Promise<void>((resolve, reject) => {
+    let out = "";
+    holder.stdout.on("data", (chunk) => {
+      out += chunk.toString("utf8");
+      if (out.includes("LOCKED")) resolve();
+    });
+    holder.on("error", reject);
+    holder.on("exit", (code) => reject(new Error(`lock holder exited early: ${code}`)));
+  });
+
+  const findLocked = mod.findLockedAgyConversationIds as (
+    ids: Iterable<string>,
+    homeDir?: string,
+  ) => Promise<Set<string>>;
+  const locked = await findLocked([activeCid, staleCid], home);
+  assert.deepEqual(Array.from(locked), [activeCid]);
+
+  // Verify repeated exit sweep scheduling attaches only ONE process exit listener
+  const before = new Set(process.listeners("exit"));
+  const scheduleExit = mod.scheduleAgyIndexPurgeOnExit as (
+    ids: Iterable<string>,
+    homeDir?: string,
+  ) => void;
+  scheduleExit([activeCid], home);
+  scheduleExit([staleCid], home);
+  const added = process.listeners("exit").filter((fn) => !before.has(fn));
+  assert.equal(added.length, 1);
+  // Clean up listener by invoking it (home has no summaries db so it's a safe no-op)
+  process.removeListener("exit", added[0]!);
+  added[0]!(0);
 });
 
