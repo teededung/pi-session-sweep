@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { existsSync, promises as fs, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, promises as fs, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -134,8 +134,109 @@ export function extractAgyConversationIds(
   return Array.from(ownedIds.size > 0 || sawScopedEntry ? ownedIds : unscopedIds);
 }
 
+function readProtoVarint(buf: Buffer, offset: number): { value: number; next: number } | undefined {
+  let result = 0;
+  let shift = 0;
+  let pos = offset;
+  while (pos < buf.length) {
+    const byte = buf[pos]!;
+    pos += 1;
+    result |= (byte & 0x7f) << shift;
+    if ((byte & 0x80) === 0) return { value: result >>> 0, next: pos };
+    shift += 7;
+    if (shift > 35) return undefined;
+  }
+  return undefined;
+}
+
+function parseTopLevelProtoFields(
+  buf: Buffer,
+): Array<{ fieldNumber: number; wireType: number; raw: Buffer; body?: Buffer }> | undefined {
+  const fields: Array<{ fieldNumber: number; wireType: number; raw: Buffer; body?: Buffer }> = [];
+  let offset = 0;
+  while (offset < buf.length) {
+    const fieldStart = offset;
+    const tagInfo = readProtoVarint(buf, offset);
+    if (!tagInfo) return undefined;
+    const fieldNumber = tagInfo.value >>> 3;
+    const wireType = tagInfo.value & 0x07;
+    offset = tagInfo.next;
+
+    if (wireType === 0) {
+      const val = readProtoVarint(buf, offset);
+      if (!val) return undefined;
+      offset = val.next;
+      fields.push({ fieldNumber, wireType, raw: buf.subarray(fieldStart, offset) });
+    } else if (wireType === 1) {
+      if (offset + 8 > buf.length) return undefined;
+      offset += 8;
+      fields.push({ fieldNumber, wireType, raw: buf.subarray(fieldStart, offset) });
+    } else if (wireType === 5) {
+      if (offset + 4 > buf.length) return undefined;
+      offset += 4;
+      fields.push({ fieldNumber, wireType, raw: buf.subarray(fieldStart, offset) });
+    } else if (wireType === 2) {
+      const lenInfo = readProtoVarint(buf, offset);
+      if (!lenInfo || lenInfo.next + lenInfo.value > buf.length) return undefined;
+      const bodyStart = lenInfo.next;
+      const bodyEnd = bodyStart + lenInfo.value;
+      offset = bodyEnd;
+      fields.push({
+        fieldNumber,
+        wireType,
+        raw: buf.subarray(fieldStart, bodyEnd),
+        body: buf.subarray(bodyStart, bodyEnd),
+      });
+    } else {
+      return undefined;
+    }
+  }
+  return fields;
+}
+
+function removeIdsFromSummaryProtoSync(protoPath: string, lowerIdsToRemove: ReadonlySet<string>): void {
+  if (lowerIdsToRemove.size === 0 || !existsSync(protoPath)) return;
+  let buf: Buffer;
+  try {
+    buf = readFileSync(protoPath);
+  } catch {
+    return;
+  }
+  const fields = parseTopLevelProtoFields(buf);
+  if (!fields) return;
+
+  const kept: Buffer[] = [];
+  let removed = 0;
+  for (const field of fields) {
+    if (field.fieldNumber === 1 && field.wireType === 2 && field.body) {
+      const inner = parseTopLevelProtoFields(field.body);
+      const keyField = inner?.find((f) => f.fieldNumber === 1 && f.wireType === 2 && f.body);
+      const key = keyField?.body?.toString("utf8").trim().toLowerCase();
+      if (key && lowerIdsToRemove.has(key)) {
+        removed += 1;
+        continue;
+      }
+    }
+    kept.push(field.raw);
+  }
+  if (removed === 0) return;
+
+  const tmpPath = `${protoPath}.${process.pid}.${Math.random().toString(36).slice(2, 8)}.tmp`;
+  try {
+    writeFileSync(tmpPath, Buffer.concat(kept), { mode: 0o600 });
+    renameSync(tmpPath, protoPath);
+  } catch {
+    try {
+      unlinkSync(tmpPath);
+    } catch {
+      // Ignore temp file cleanup failure
+    }
+  }
+}
+
 /**
- * Synchronously purges `conversation_summaries.db` rows and JSON cache entries
+ * Synchronously purges `conversation_summaries.db` rows (including FTS5
+ * tombstones), `jetbox_summaries_proto.pb` entries, and JSON cache entries
  * (`cache/conversation_metadata.json`, `cache/last_conversations.json`) for a
  * known set of lowercased Antigravity conversation IDs.
  *
@@ -163,45 +264,75 @@ export function purgeAgyConversationIndexesSync(
     try {
       summaryDb = new DatabaseSync(summariesDbPath);
       summaryDb.exec("PRAGMA busy_timeout = 2000;");
+      let inTx = false;
+      let deletedFtsChanges = 0;
       try {
-        const deleteById = summaryDb.prepare(
-          "DELETE FROM conversation_summaries WHERE LOWER(conversation_id) = ?",
-        );
-        for (const cid of normalizedIds) {
-          deleteById.run(cid);
-        }
+        summaryDb.exec("BEGIN IMMEDIATE;");
+        inTx = true;
       } catch {
-        // Best-effort
+        inTx = false;
       }
       try {
-        const deleteByParent = summaryDb.prepare(
-          "DELETE FROM conversation_summaries WHERE LOWER(parent_conversation_id) = ?",
-        );
-        for (const cid of normalizedIds) {
-          deleteByParent.run(cid);
+        try {
+          const deleteById = summaryDb.prepare(
+            "DELETE FROM conversation_summaries WHERE LOWER(conversation_id) = ?",
+          );
+          for (const cid of normalizedIds) {
+            deleteById.run(cid);
+          }
+        } catch {
+          // Best-effort
+        }
+        try {
+          const deleteByParent = summaryDb.prepare(
+            "DELETE FROM conversation_summaries WHERE LOWER(parent_conversation_id) = ?",
+          );
+          for (const cid of normalizedIds) {
+            deleteByParent.run(cid);
+          }
+        } catch {
+          // Optional column
+        }
+        try {
+          const deleteFts = summaryDb.prepare(
+            "DELETE FROM conversations_fts WHERE LOWER(conversation_id) = ?",
+          );
+          for (const cid of normalizedIds) {
+            const res = deleteFts.run(cid);
+            deletedFtsChanges += Number(res.changes ?? 0);
+          }
+        } catch {
+          // Optional FTS table on older agy versions
+        }
+        try {
+          const deleteParentEdge = summaryDb.prepare(
+            "DELETE FROM conversation_parents WHERE LOWER(conversation_id) = ? OR LOWER(parent_id) = ?",
+          );
+          for (const cid of normalizedIds) {
+            deleteParentEdge.run(cid, cid);
+          }
+        } catch {
+          // Optional parent-edge table on older agy versions
+        }
+        if (inTx) {
+          summaryDb.exec("COMMIT;");
+          inTx = false;
         }
       } catch {
-        // Optional column
+        if (inTx) {
+          try {
+            summaryDb.exec("ROLLBACK;");
+          } catch {
+            // Ignore rollback error
+          }
+        }
       }
-      try {
-        const deleteFts = summaryDb.prepare(
-          "DELETE FROM conversations_fts WHERE LOWER(conversation_id) = ?",
-        );
-        for (const cid of normalizedIds) {
-          deleteFts.run(cid);
+      if (deletedFtsChanges > 0) {
+        try {
+          summaryDb.exec("INSERT INTO conversations_fts(conversations_fts) VALUES('optimize');");
+        } catch {
+          // Non-FTS5 table or busy DB
         }
-      } catch {
-        // Optional FTS table on older agy versions
-      }
-      try {
-        const deleteParentEdge = summaryDb.prepare(
-          "DELETE FROM conversation_parents WHERE LOWER(conversation_id) = ? OR LOWER(parent_id) = ?",
-        );
-        for (const cid of normalizedIds) {
-          deleteParentEdge.run(cid, cid);
-        }
-      } catch {
-        // Optional parent-edge table on older agy versions
       }
     } catch {
       // Ignore locked/corrupt DB on exit
@@ -213,6 +344,9 @@ export function purgeAgyConversationIndexesSync(
       }
     }
   }
+
+  // Strip deleted IDs from jetbox_summaries_proto.pb so deleted sessions never bloat periodic proto flushes
+  removeIdsFromSummaryProtoSync(join(agyCliDir, "jetbox_summaries_proto.pb"), normalizedIds);
 
   // Clean cache/conversation_metadata.json
   const metadataPath = join(agyCliDir, "cache", "conversation_metadata.json");

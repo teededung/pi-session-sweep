@@ -771,3 +771,118 @@ test("findLockedAgyConversationIds detects active OS flock without false positiv
   added[0]!(0);
 });
 
+test("purgeAgyConversationIndexesSync strips jetbox_summaries_proto.pb entries and optimizes FTS5 tombstones", async (t) => {
+  const home = await mkdtemp(path.join(tmpdir(), "pi-session-sweep-proto-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+
+  const agyCliDir = path.join(home, ".gemini", "antigravity-cli");
+  await mkdir(agyCliDir, { recursive: true });
+
+  const keepId = "11111111-1111-4111-8111-111111111111";
+  const dropId1 = "22222222-2222-4222-8222-222222222222";
+  const dropId2 = "33333333-3333-4333-8333-333333333333";
+
+  const encodeVarint = (value: number): Buffer => {
+    const bytes: number[] = [];
+    let v = value >>> 0;
+    while (v >= 0x80) {
+      bytes.push((v & 0x7f) | 0x80);
+      v >>>= 7;
+    }
+    bytes.push(v);
+    return Buffer.from(bytes);
+  };
+  const encodeLD = (fieldNum: number, body: Buffer): Buffer =>
+    Buffer.concat([encodeVarint((fieldNum << 3) | 2), encodeVarint(body.length), body]);
+  const mapEntry = (id: string, payload: string): Buffer =>
+    encodeLD(
+      1,
+      Buffer.concat([
+        encodeLD(1, Buffer.from(id, "utf8")),
+        encodeLD(2, Buffer.from(payload, "utf8")),
+      ]),
+    );
+  const unknownField = Buffer.concat([encodeVarint((9 << 3) | 0), encodeVarint(77)]);
+
+  const protoPath = path.join(agyCliDir, "jetbox_summaries_proto.pb");
+  await writeFile(
+    protoPath,
+    Buffer.concat([
+      mapEntry(keepId, "keep-summary-payload"),
+      mapEntry(dropId1, "drop-1-payload-" + "a".repeat(300)),
+      mapEntry(dropId2, "drop-2-payload-" + "b".repeat(300)),
+      unknownField,
+    ]),
+  );
+
+  // Build real FTS5 conversation_summaries.db with multiple separate segments so tombstones exist before optimize
+  const summariesDbPath = path.join(agyCliDir, "conversation_summaries.db");
+  const db = new DatabaseSync(summariesDbPath);
+  db.exec(`
+    PRAGMA journal_mode = WAL;
+    CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, parent_conversation_id TEXT);
+    CREATE VIRTUAL TABLE conversations_fts USING fts5(conversation_id UNINDEXED, content);
+    CREATE TABLE conversation_parents (conversation_id TEXT, parent_id TEXT);
+  `);
+  const insSum = db.prepare(
+    "INSERT INTO conversation_summaries (conversation_id, parent_conversation_id) VALUES (?, ?)",
+  );
+  const insFts = db.prepare("INSERT INTO conversations_fts (conversation_id, content) VALUES (?, ?)");
+  insSum.run(keepId, "");
+  insFts.run(keepId, "keepterm alpha");
+  for (let i = 0; i < 12; i++) {
+    insFts.run(dropId1, `dropterm1_${i} ${"junkword ".repeat(30)}`);
+    insFts.run(dropId2, `dropterm2_${i} ${"otherjunk ".repeat(30)}`);
+  }
+  insSum.run(dropId1, "");
+  insSum.run(dropId2, dropId1);
+  db.close();
+
+  const beforeProtoSize = (await stat(protoPath)).size;
+  purgeAgyConversationIndexesSync([dropId1, dropId2], home);
+
+  // 1. jetbox_summaries_proto.pb stripped dropId1 & dropId2 while preserving keepId and unknownField.
+  const afterProto = await readFile(protoPath);
+  assert.ok(afterProto.length < beforeProtoSize);
+  assert.ok(afterProto.includes(keepId));
+  assert.ok(!afterProto.includes(dropId1));
+  assert.ok(!afterProto.includes(dropId2));
+  assert.ok(afterProto.subarray(afterProto.length - unknownField.length).equals(unknownField));
+
+  // 2. Re-running for an absent ID does not touch proto mtime.
+  const mtimeBeforeNoop = (await stat(protoPath)).mtimeMs;
+  purgeAgyConversationIndexesSync(["99999999-9999-4999-8999-999999999999"], home);
+  assert.equal((await stat(protoPath)).mtimeMs, mtimeBeforeNoop);
+
+  // 3. FTS5 table removed dropped chunks and optimized away tombstone b-tree segments.
+  const verifyDb = new DatabaseSync(summariesDbPath, { readOnly: true });
+  try {
+    const remainingSums = verifyDb
+      .prepare("SELECT conversation_id FROM conversation_summaries")
+      .all() as Array<{ conversation_id: string }>;
+    assert.deepEqual(
+      remainingSums.map((r) => r.conversation_id),
+      [keepId],
+    );
+    const remainingFts = verifyDb
+      .prepare("SELECT COUNT(*) AS c FROM conversations_fts")
+      .get() as { c: number };
+    assert.equal(remainingFts.c, 1);
+    // After FTS5 'optimize', structure has 1 merged b-tree level (only a few blocks, no dead 'junkword' blocks)
+    const ftsDataCount = verifyDb
+      .prepare("SELECT COUNT(*) AS c FROM conversations_fts_data")
+      .get() as { c: number };
+    assert.ok(
+      ftsDataCount.c <= 4,
+      `expected FTS5 optimize to compact conversations_fts_data to <=4 blocks, got ${ftsDataCount.c}`,
+    );
+    assert.equal(
+      (verifyDb.prepare("PRAGMA integrity_check").get() as { integrity_check: string })
+        .integrity_check,
+      "ok",
+    );
+  } finally {
+    verifyDb.close();
+  }
+});
+
